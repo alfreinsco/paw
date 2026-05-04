@@ -37,6 +37,7 @@ import {
   isLikelyAudioFile,
   parseTitleArtistFromFileName,
 } from '@/lib/audio-import'
+import { useTransposeAudioEngine } from '@/hooks/use-transpose-audio'
 
 type Section = 'intro' | 'verse' | 'chorus' | 'bridge' | 'ending'
 type NavTab = 'library' | 'player' | 'settings'
@@ -62,6 +63,8 @@ export default function Home() {
   const [linkFolderBusy, setLinkFolderBusy] = useState(false)
   const [librarySearch, setLibrarySearch] = useState('')
   const [durationOverride, setDurationOverride] = useState<number | null>(null)
+  const [toneReadyId, setToneReadyId] = useState<string | null>(null)
+  const progressRef = useRef(0)
   const folderHandlesRef = useRef<Map<string, FileSystemFileHandle>>(new Map())
   /** Mencegah hasil pemindaian lama menimpa setelah unlink / ganti folder. */
   const folderScanTokenRef = useRef(0)
@@ -77,11 +80,8 @@ export default function Home() {
   const [importBusy, setImportBusy] = useState(false)
   const [importError, setImportError] = useState<string | null>(null)
 
-  const audioRef = useRef<HTMLAudioElement | null>(null)
-  const objectUrlRef = useRef<string | null>(null)
   const waitForEndRef = useRef(waitForEnd)
   const queuedSectionRef = useRef<Section | null>(null)
-  const isPlayingRef = useRef(isPlaying)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const librarySongs = useMemo(
@@ -91,7 +91,24 @@ export default function Home() {
 
   waitForEndRef.current = waitForEnd
   queuedSectionRef.current = queuedSection
-  isPlayingRef.current = isPlaying
+  const transposeAudio = useTransposeAudioEngine({
+    onProgress: (t) => {
+      progressRef.current = t
+      setProgress(t)
+    },
+    onDuration: (d) => {
+      setDurationOverride(Number.isFinite(d) && d > 0 ? d : null)
+    },
+    onEnded: () => {
+      setIsPlaying(false)
+      setProgress(0)
+      progressRef.current = 0
+      if (waitForEndRef.current && queuedSectionRef.current) {
+        setActiveSection(queuedSectionRef.current)
+        setQueuedSection(null)
+      }
+    },
+  })
 
   const refreshLibrary = useCallback(async () => {
     const list = await getAllSongMeta()
@@ -152,59 +169,23 @@ export default function Home() {
     }
   }, [activeTab, mounted, refreshLibrary])
 
-  /** Audio element + events */
-  useEffect(() => {
-    const audio = new Audio()
-    audioRef.current = audio
-
-    const onTimeUpdate = () => setProgress(audio.currentTime)
-
-    const onEnded = () => {
-      setIsPlaying(false)
-      setProgress(0)
-      if (waitForEndRef.current && queuedSectionRef.current) {
-        setActiveSection(queuedSectionRef.current)
-        setQueuedSection(null)
-      }
-    }
-
-    audio.addEventListener('timeupdate', onTimeUpdate)
-    audio.addEventListener('ended', onEnded)
-
-    return () => {
-      audio.pause()
-      audio.removeEventListener('timeupdate', onTimeUpdate)
-      audio.removeEventListener('ended', onEnded)
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current)
-        objectUrlRef.current = null
-      }
-      audioRef.current = null
-    }
-  }, [])
-
   useEffect(() => {
     setDurationOverride(null)
   }, [currentSong?.id])
 
-  /** Muat sumber audio: IndexedDB atau file langsung dari folder (File System Access API). */
+  /** Muat blob ke mesin audio (Tone) — IndexedDB atau folder. */
   useEffect(() => {
-    const audio = audioRef.current
-    if (!audio) return
-
     if (!currentSong) {
-      audio.pause()
-      audio.removeAttribute('src')
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current)
-        objectUrlRef.current = null
-      }
+      transposeAudio.disposePlayer()
+      setToneReadyId(null)
       setProgress(0)
+      progressRef.current = 0
+      setDurationOverride(null)
       return
     }
 
     let cancelled = false
-    audio.pause()
+    setToneReadyId(null)
 
     ;(async () => {
       let blob: Blob | undefined
@@ -222,64 +203,40 @@ export default function Home() {
       }
       if (cancelled || !blob) return
 
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current)
-        objectUrlRef.current = null
+      try {
+        await transposeAudio.loadBlob(blob)
+      } catch {
+        setIsPlaying(false)
+        return
       }
-
-      const url = URL.createObjectURL(blob)
-      objectUrlRef.current = url
-      audio.src = url
-      audio.load()
-
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          audio.removeEventListener('canplay', done)
-          audio.removeEventListener('error', onErr)
-          resolve()
-        }
-        const onErr = () => {
-          audio.removeEventListener('canplay', done)
-          audio.removeEventListener('error', onErr)
-          resolve()
-        }
-        audio.addEventListener('canplay', done)
-        audio.addEventListener('error', onErr)
-      })
-
       if (cancelled) return
-      if (Number.isFinite(audio.duration) && audio.duration > 0) {
-        setDurationOverride(audio.duration)
-      }
-      audio.currentTime = 0
+      setToneReadyId(currentSong.id)
       setProgress(0)
-      if (isPlayingRef.current) {
-        void audio.play().catch(() => setIsPlaying(false))
-      }
+      progressRef.current = 0
     })()
 
     return () => {
       cancelled = true
     }
-  }, [currentSong?.id])
+  }, [currentSong?.id, transposeAudio])
 
-  /** Play / pause */
+  /** Play / pause (Tone + transpose). */
   useEffect(() => {
-    const audio = audioRef.current
-    if (!audio?.src) return
+    if (!currentSong || toneReadyId !== currentSong.id) return
     if (isPlaying) {
-      void audio.play().catch(() => setIsPlaying(false))
+      void transposeAudio.playFrom(progressRef.current).catch(() => setIsPlaying(false))
     } else {
-      audio.pause()
+      transposeAudio.pause()
     }
-  }, [isPlaying])
+  }, [isPlaying, currentSong, toneReadyId, transposeAudio])
 
-  /** Volume */
   useEffect(() => {
-    const audio = audioRef.current
-    if (!audio) return
-    audio.volume = Math.min(1, Math.max(0, volume / 100))
-  }, [volume])
+    transposeAudio.setVolumeLinear(volume / 100)
+  }, [volume, transposeAudio, toneReadyId])
+
+  useEffect(() => {
+    transposeAudio.setTranspose(transpose)
+  }, [transpose, transposeAudio])
 
   const sections: Section[] = ['intro', 'verse', 'chorus', 'bridge', 'ending']
 
@@ -300,6 +257,7 @@ export default function Home() {
     const next = librarySongs[(idx + 1) % librarySongs.length]
     setCurrentSong(next)
     setProgress(0)
+    progressRef.current = 0
     setActiveSection(null)
     setQueuedSection(null)
     setIsPlaying(true)
@@ -311,18 +269,20 @@ export default function Home() {
     const prev = librarySongs[(idx - 1 + librarySongs.length) % librarySongs.length]
     setCurrentSong(prev)
     setProgress(0)
+    progressRef.current = 0
     setActiveSection(null)
     setQueuedSection(null)
     setIsPlaying(true)
   }
 
-  const handleProgressChange = useCallback((value: number) => {
-    const audio = audioRef.current
-    if (audio && audio.src) {
-      audio.currentTime = value
-    }
-    setProgress(value)
-  }, [])
+  const handleProgressChange = useCallback(
+    (value: number) => {
+      progressRef.current = value
+      setProgress(value)
+      void transposeAudio.seek(value)
+    },
+    [transposeAudio],
+  )
 
   const handlePlayPause = useCallback(() => {
     if (!currentSong) return
@@ -677,6 +637,7 @@ export default function Home() {
                     onClick={() => {
                       setCurrentSong(song)
                       setProgress(0)
+                      progressRef.current = 0
                       setActiveTab('player')
                       setIsPlaying(true)
                     }}
