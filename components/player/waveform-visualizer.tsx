@@ -10,7 +10,7 @@ interface WaveformVisualizerProps {
 
 export function WaveformVisualizer({ isPlaying, progress }: WaveformVisualizerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const animationRef = useRef<number>()
+  const animationRef = useRef<number | undefined>(undefined)
   const barsRef = useRef<number[]>([])
   const { resolvedTheme } = useTheme()
   const isDark = resolvedTheme !== 'light'

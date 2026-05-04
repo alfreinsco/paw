@@ -1,11 +1,16 @@
 const AUDIO_EXT = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac|webm|wma|aif|aiff|caf|mp2|mpa)$/i
 
+/** Deteksi audio dari nama file (pemindaian folder / MIME kosong). */
+export function isLikelyAudioFileName(fileName: string): boolean {
+  return AUDIO_EXT.test(fileName)
+}
+
 /** Banyak OS/browser mengosongkan `file.type`; gunakan ekstensi sebagai cadangan. */
 export function isLikelyAudioFile(file: File): boolean {
   if (file.type.startsWith('audio/')) return true
   if (file.type === 'audio/mp4' || file.type === 'video/mp4') return true
   if (file.type === '' || file.type === 'application/octet-stream') {
-    return AUDIO_EXT.test(file.name)
+    return isLikelyAudioFileName(file.name)
   }
   return false
 }

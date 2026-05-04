@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useCallback, useEffect, useRef } from 'react'
+import { useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { Card } from '@/components/ui/card'
 import { Switch } from '@/components/ui/switch'
 import { Label } from '@/components/ui/label'
@@ -9,10 +9,29 @@ import { SectionButton } from '@/components/player/section-button'
 import { TransposeControl } from '@/components/player/transpose-control'
 import { PlayerControls } from '@/components/player/player-controls'
 import { BottomNav } from '@/components/player/bottom-nav'
-import { ChevronLeft, ChevronRight, Moon, Sun, Music, Search, Plus, Volume2, Smartphone } from 'lucide-react'
+import {
+  ChevronLeft,
+  ChevronRight,
+  FolderOpen,
+  Moon,
+  Sun,
+  Music,
+  Search,
+  Plus,
+  Volume2,
+  Smartphone,
+} from 'lucide-react'
 import { useTheme } from 'next-themes'
 import type { SongMeta } from '@/lib/song-db'
 import { getAllSongMeta, getSongBlob, saveSong } from '@/lib/song-db'
+import {
+  clearMusicRootHandle,
+  ensureDirectoryReadPermission,
+  getMusicRootHandle,
+  isDirectoryPickerSupported,
+  saveMusicRootHandle,
+} from '@/lib/music-folder-settings'
+import { scanDirectoryForAudio, type ScannedFolderSong } from '@/lib/scan-music-folder'
 import {
   getAudioDurationFromFile,
   isLikelyAudioFile,
@@ -22,12 +41,31 @@ import {
 type Section = 'intro' | 'verse' | 'chorus' | 'bridge' | 'ending'
 type NavTab = 'library' | 'player' | 'settings'
 
+function scannedToSongMeta(s: ScannedFolderSong): SongMeta {
+  return {
+    id: s.id,
+    title: s.title,
+    artist: s.artist,
+    durationSeconds: s.durationSeconds,
+    mimeType: s.mimeType,
+    createdAt: 0,
+  }
+}
+
 export default function Home() {
   const { theme, setTheme, resolvedTheme } = useTheme()
   const [mounted, setMounted] = useState(false)
   const [activeTab, setActiveTab] = useState<NavTab>('player')
-  const [librarySongs, setLibrarySongs] = useState<SongMeta[]>([])
+  const [idbSongList, setIdbSongList] = useState<SongMeta[]>([])
+  const [folderSongList, setFolderSongList] = useState<SongMeta[]>([])
+  const [folderRootName, setFolderRootName] = useState<string | null>(null)
+  const [linkFolderBusy, setLinkFolderBusy] = useState(false)
   const [librarySearch, setLibrarySearch] = useState('')
+  const [durationOverride, setDurationOverride] = useState<number | null>(null)
+  const folderHandlesRef = useRef<Map<string, FileSystemFileHandle>>(new Map())
+  /** Mencegah hasil pemindaian lama menimpa setelah unlink / ganti folder. */
+  const folderScanTokenRef = useRef(0)
+
   const [currentSong, setCurrentSong] = useState<SongMeta | null>(null)
   const [isPlaying, setIsPlaying] = useState(false)
   const [progress, setProgress] = useState(0)
@@ -46,19 +84,61 @@ export default function Home() {
   const isPlayingRef = useRef(isPlaying)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
+  const librarySongs = useMemo(
+    () => [...folderSongList, ...idbSongList],
+    [folderSongList, idbSongList],
+  )
+
   waitForEndRef.current = waitForEnd
   queuedSectionRef.current = queuedSection
   isPlayingRef.current = isPlaying
 
   const refreshLibrary = useCallback(async () => {
     const list = await getAllSongMeta()
-    setLibrarySongs(list)
-    setCurrentSong((prev) => {
-      if (list.length === 0) return null
-      if (prev && list.some((s) => s.id === prev.id)) return prev
-      return list[0]
-    })
+    setIdbSongList(list)
   }, [])
+
+  /** Sinkronkan lagu yang dipilih bila daftar berubah (folder diimpor ulang / IDB). */
+  useEffect(() => {
+    setCurrentSong((prev) => {
+      if (librarySongs.length === 0) return null
+      if (prev && librarySongs.some((s) => s.id === prev.id)) return prev
+      return librarySongs[0]
+    })
+  }, [librarySongs])
+
+  const applyFolderScan = useCallback(async (root: FileSystemDirectoryHandle, token: number) => {
+    const scanned = await scanDirectoryForAudio(root)
+    if (token !== folderScanTokenRef.current) return
+    const m = new Map<string, FileSystemFileHandle>()
+    for (const s of scanned) {
+      m.set(s.id, s.fileHandle)
+    }
+    folderHandlesRef.current = m
+    setFolderSongList(scanned.map(scannedToSongMeta))
+    setFolderRootName(root.name)
+  }, [])
+
+  /** Pulihkan folder musik tersimpan (tanpa unggah ulang). */
+  useEffect(() => {
+    if (!mounted) return
+    let cancelled = false
+    const tokenAtStart = folderScanTokenRef.current
+    ;(async () => {
+      const root = await getMusicRootHandle()
+      if (cancelled || folderScanTokenRef.current !== tokenAtStart || !root) return
+      const ok = await ensureDirectoryReadPermission(root)
+      if (cancelled || folderScanTokenRef.current !== tokenAtStart || !ok) return
+      try {
+        await applyFolderScan(root, tokenAtStart)
+      } catch {
+        /* handle tidak valid lagi */
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [mounted, applyFolderScan])
 
   useEffect(() => {
     setMounted(true)
@@ -103,7 +183,11 @@ export default function Home() {
     }
   }, [])
 
-  /** Muat blob lagu ke audio saat lagu dipilih */
+  useEffect(() => {
+    setDurationOverride(null)
+  }, [currentSong?.id])
+
+  /** Muat sumber audio: IndexedDB atau file langsung dari folder (File System Access API). */
   useEffect(() => {
     const audio = audioRef.current
     if (!audio) return
@@ -123,7 +207,19 @@ export default function Home() {
     audio.pause()
 
     ;(async () => {
-      const blob = await getSongBlob(currentSong.id)
+      let blob: Blob | undefined
+      if (currentSong.id.startsWith('folder:')) {
+        const fh = folderHandlesRef.current.get(currentSong.id)
+        if (fh) {
+          try {
+            blob = await fh.getFile()
+          } catch {
+            blob = undefined
+          }
+        }
+      } else {
+        blob = await getSongBlob(currentSong.id)
+      }
       if (cancelled || !blob) return
 
       if (objectUrlRef.current) {
@@ -152,6 +248,9 @@ export default function Home() {
       })
 
       if (cancelled) return
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        setDurationOverride(audio.duration)
+      }
       audio.currentTime = 0
       setProgress(0)
       if (isPlayingRef.current) {
@@ -277,6 +376,70 @@ export default function Home() {
     }
   }
 
+  const handleLinkMusicFolder = async () => {
+    if (!isDirectoryPickerSupported()) {
+      setImportError(
+        'Browser ini tidak mendukung pemilihan folder. Gunakan Chrome atau Edge di desktop, atau tetap gunakan tombol + untuk menambah file.',
+      )
+      return
+    }
+    setImportError(null)
+    setLinkFolderBusy(true)
+    try {
+      const dir = await window.showDirectoryPicker({
+        id: 'paw-music-library',
+        mode: 'read',
+        startIn: 'music',
+      })
+      const ok = await ensureDirectoryReadPermission(dir)
+      if (!ok) {
+        setImportError('Izin baca folder ditolak. Coba pilih folder lagi dan izinkan akses.')
+        return
+      }
+      await saveMusicRootHandle(dir)
+      const token = ++folderScanTokenRef.current
+      await applyFolderScan(dir, token)
+    } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') return
+      setImportError(e instanceof Error ? e.message : 'Gagal menghubungkan folder musik')
+    } finally {
+      setLinkFolderBusy(false)
+    }
+  }
+
+  const handleRefreshFolderList = async () => {
+    setImportError(null)
+    setLinkFolderBusy(true)
+    try {
+      const root = await getMusicRootHandle()
+      if (!root) return
+      const ok = await ensureDirectoryReadPermission(root)
+      if (!ok) {
+        setImportError('Izin baca folder ditolak. Izinkan akses lalu coba segarkan lagi.')
+        return
+      }
+      const token = ++folderScanTokenRef.current
+      await applyFolderScan(root, token)
+    } catch (e) {
+      setImportError(e instanceof Error ? e.message : 'Gagal memperbarui daftar folder')
+    } finally {
+      setLinkFolderBusy(false)
+    }
+  }
+
+  const handleUnlinkMusicFolder = async () => {
+    setImportError(null)
+    folderScanTokenRef.current += 1
+    try {
+      await clearMusicRootHandle()
+      setFolderSongList([])
+      setFolderRootName(null)
+      folderHandlesRef.current = new Map()
+    } catch (e) {
+      setImportError(e instanceof Error ? e.message : 'Gagal memutus folder')
+    }
+  }
+
   const filteredLibrary = librarySongs.filter((s) => {
     const q = librarySearch.trim().toLowerCase()
     if (!q) return true
@@ -284,7 +447,7 @@ export default function Home() {
   })
 
   const durationSeconds = currentSong?.durationSeconds ?? 0
-  const safeDuration = Math.max(durationSeconds, 0.01)
+  const safeDuration = Math.max(durationSeconds, durationOverride ?? 0, 0.01)
   const waveformProgress = safeDuration > 0 ? progress / safeDuration : 0
 
   return (
@@ -438,6 +601,57 @@ export default function Home() {
               <p className="text-sm text-muted-foreground">Mengimpor lagu…</p>
             )}
 
+            <Card className="space-y-3 border-border bg-card p-4">
+              <p className="text-sm text-muted-foreground">
+                <strong className="text-foreground">Folder musik:</strong> pilih folder sekali (mis. folder
+                Musik). Daftar lagu dibaca langsung dari disk — tidak perlu mengunggah ulang setiap kali,
+                selama folder tetap di tempat yang sama dan izin masih diberikan.
+              </p>
+              {isDirectoryPickerSupported() ? (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleLinkMusicFolder()}
+                    disabled={linkFolderBusy || importBusy}
+                    className="inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                  >
+                    <FolderOpen className="h-4 w-4 shrink-0" />
+                    {linkFolderBusy ? 'Memindai…' : 'Hubungkan folder musik'}
+                  </button>
+                </div>
+              ) : (
+                <p className="text-xs text-amber-600 dark:text-amber-400">
+                  Pemilihan folder tidak didukung di browser/perangkat ini. Gunakan Chrome atau Edge di
+                  desktop, atau impor file dengan tombol +.
+                </p>
+              )}
+              {folderRootName && (
+                <div className="flex flex-col gap-2 border-t border-border pt-3 text-sm sm:flex-row sm:items-center sm:justify-between">
+                  <span className="font-medium text-foreground">
+                    Terhubung: <span className="text-primary">{folderRootName}</span> ({folderSongList.length}{' '}
+                    lagu)
+                  </span>
+                  <div className="flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      disabled={linkFolderBusy}
+                      onClick={() => void handleRefreshFolderList()}
+                      className="text-primary underline-offset-2 hover:underline disabled:opacity-50"
+                    >
+                      Segarkan daftar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleUnlinkMusicFolder()}
+                      className="text-destructive underline-offset-2 hover:underline"
+                    >
+                      Putuskan
+                    </button>
+                  </div>
+                </div>
+              )}
+            </Card>
+
             <div className="relative">
               <Search className="absolute left-3 top-3 h-5 w-5 text-muted-foreground" />
               <input
@@ -452,7 +666,7 @@ export default function Home() {
               {filteredLibrary.length === 0 ? (
                 <p className="py-8 text-center text-sm text-muted-foreground">
                   {librarySongs.length === 0
-                    ? 'Belum ada lagu. Tekan + untuk menambah file audio (MP3, WAV, M4A, dll.).'
+                    ? 'Belum ada lagu. Hubungkan folder musik di atas, atau tekan + untuk menyimpan file ke perangkat (IndexedDB).'
                     : 'Tidak ada lagu yang cocok dengan pencarian.'}
                 </p>
               ) : (
